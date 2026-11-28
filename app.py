@@ -52,10 +52,17 @@ def init_db(db_path: str) -> None:
             CREATE TABLE IF NOT EXISTS processed_messages (
                 message_id TEXT PRIMARY KEY,
                 sender TEXT NOT NULL,
-                created_at TEXT NOT NULL
+                created_at TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'done',
+                updated_at TEXT
             )
             """
         )
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(processed_messages)")}
+        if "status" not in columns:
+            conn.execute("ALTER TABLE processed_messages ADD COLUMN status TEXT NOT NULL DEFAULT 'done'")
+        if "updated_at" not in columns:
+            conn.execute("ALTER TABLE processed_messages ADD COLUMN updated_at TEXT")
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS conversation_history (
@@ -94,16 +101,49 @@ def verify_meta_signature(raw_body: bytes, signature_header: Optional[str], app_
         raise HTTPException(status_code=403, detail="Invalid X-Hub-Signature-256")
 
 
-def mark_message_if_new(db_path: str, message_id: str, sender: str) -> bool:
-    """Devuelve True si el mensaje es nuevo; False si Meta reenvió un duplicado."""
+def claim_message(db_path: str, message_id: str, sender: str) -> bool | str:
+    """Claim atomically; failed/stale deliveries can be retried by Meta."""
     init_db(db_path)
-    with sqlite3.connect(db_path) as conn:
+    now = datetime.now(UTC)
+    with sqlite3.connect(db_path, timeout=30) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT status, updated_at FROM processed_messages WHERE message_id = ?",
+            (message_id,),
+        ).fetchone()
+        if row:
+            status, updated_at = row
+            if status == "done":
+                return False
+            if status == "processing" and updated_at:
+                try:
+                    age = now - datetime.fromisoformat(updated_at)
+                    if age.total_seconds() < 300:
+                        return "busy"
+                except ValueError:
+                    pass
+            conn.execute(
+                "UPDATE processed_messages SET status='processing', updated_at=? WHERE message_id=?",
+                (now.isoformat(), message_id),
+            )
+            return True
         cur = conn.execute(
-            "INSERT OR IGNORE INTO processed_messages (message_id, sender, created_at) VALUES (?, ?, ?)",
-            (message_id, sender, datetime.now(UTC).isoformat()),
+            "INSERT INTO processed_messages (message_id, sender, created_at, status, updated_at) "
+            "VALUES (?, ?, ?, 'processing', ?)",
+            (message_id, sender, now.isoformat(), now.isoformat()),
+        )
+        return cur.rowcount == 1
+
+
+def finish_message(db_path: str, message_id: str, status: str) -> None:
+    if status not in {"done", "failed"}:
+        raise ValueError("Invalid message status")
+    with sqlite3.connect(db_path, timeout=30) as conn:
+        conn.execute(
+            "UPDATE processed_messages SET status=?, updated_at=? WHERE message_id=?",
+            (status, datetime.now(UTC).isoformat(), message_id),
         )
         conn.commit()
-        return cur.rowcount == 1
 
 
 def save_turn(db_path: str, sender: str, role: str, content: str) -> None:
@@ -156,7 +196,16 @@ def validate_slot_datetime(date_iso: str, settings: dict) -> tuple[datetime, dat
             f"Horario fuera de atención ({settings['open_hour']}:00 - {settings['close_hour']}:00)."
         )
 
+    elapsed_minutes = (start_dt.hour - settings["open_hour"]) * 60 + start_dt.minute
+    if start_dt.second or start_dt.microsecond or elapsed_minutes % settings["slot_minutes"]:
+        raise ValueError(f"El horario debe coincidir con intervalos de {settings['slot_minutes']} minutos.")
+
     end_dt = start_dt + timedelta(minutes=settings["slot_minutes"])
+    closing_time = start_dt.replace(
+        hour=settings["close_hour"], minute=0, second=0, microsecond=0
+    )
+    if end_dt > closing_time:
+        raise ValueError("La cita terminaría después del horario de cierre.")
     return start_dt, end_dt
 
 
@@ -320,8 +369,6 @@ def run_agent(sender: str, user_message: str, settings: dict) -> str:
         msg = resp.choices[0].message
         if not msg.tool_calls:
             reply_text = msg.content or "Gracias por escribirnos."
-            save_turn(settings["database_path"], sender, "user", user_message)
-            save_turn(settings["database_path"], sender, "assistant", reply_text)
             return reply_text
 
         messages.append(msg)
@@ -424,10 +471,21 @@ async def receive_whatsapp_webhook(
     processed = 0
 
     for item in messages:
-        if not mark_message_if_new(settings["database_path"], item["message_id"], item["sender"]):
+        claim = claim_message(settings["database_path"], item["message_id"], item["sender"])
+        if claim == "busy":
+            raise HTTPException(status_code=503, detail="Message is currently being processed; retry later")
+        if not claim:
             continue
-        reply_text = run_agent(item["sender"], item["text"], settings)
-        send_whatsapp_text(item["sender"], reply_text, settings)
+        try:
+            reply_text = run_agent(item["sender"], item["text"], settings)
+            send_whatsapp_text(item["sender"], reply_text, settings)
+        except Exception:
+            finish_message(settings["database_path"], item["message_id"], "failed")
+            logger.exception("Failed processing WhatsApp message %s", item["message_id"])
+            raise
+        save_turn(settings["database_path"], item["sender"], "user", item["text"])
+        save_turn(settings["database_path"], item["sender"], "assistant", reply_text)
+        finish_message(settings["database_path"], item["message_id"], "done")
         processed += 1
 
     return {"status": "ok", "processed": processed}

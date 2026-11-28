@@ -115,7 +115,7 @@ def test_book_calendar_prevents_double_booking(tmp_path):
     future_day = datetime.now(tz) + timedelta(days=3)
     while future_day.weekday() == 6:
         future_day += timedelta(days=1)
-    slot_iso = future_day.replace(hour=10, minute=0, second=0, microsecond=0).isoformat()
+    slot_iso = future_day.replace(hour=10, minute=15, second=0, microsecond=0).isoformat()
 
     settings = {
         "timezone": "America/Bogota",
@@ -140,3 +140,54 @@ def test_book_calendar_prevents_double_booking(tmp_path):
 
         with pytest.raises(ValueError, match="ya fue reservado"):
             bot_app.book_calendar_appointment("57300999", "Luis", "Valoración", slot_iso, settings)
+
+
+
+def test_failed_webhook_message_can_be_retried(tmp_path, monkeypatch):
+    secret = "app-secret"
+    monkeypatch.setenv("WHATSAPP_APP_SECRET", secret)
+    monkeypatch.setenv("DATABASE_PATH", str(tmp_path / "retry.db"))
+    payload = {"entry": [{"changes": [{"value": {"messages": [
+        {"id": "wamid.retry", "from": "573001112233", "type": "text", "text": {"body": "Hola"}}
+    ]}}]}]}
+    raw = json.dumps(payload).encode()
+    sig = sign_payload(secret, raw)
+
+    with patch("app.run_agent", side_effect=[RuntimeError("temporary"), "Listo"]) as agent, \
+         patch("app.send_whatsapp_text") as send:
+        safe_client = TestClient(bot_app.app, raise_server_exceptions=False)
+        failed = safe_client.post("/webhook", content=raw, headers={"X-Hub-Signature-256": sig})
+        retried = safe_client.post("/webhook", content=raw, headers={"X-Hub-Signature-256": sig})
+
+    assert failed.status_code == 500
+    assert retried.status_code == 200
+    assert retried.json()["processed"] == 1
+    assert agent.call_count == 2
+    send.assert_called_once()
+
+
+def test_validate_slot_rejects_non_grid_and_closing_overrun():
+    settings = {
+        "timezone": "America/Bogota",
+        "open_hour": 8,
+        "close_hour": 18,
+        "slot_minutes": 45,
+    }
+    tz = ZoneInfo("America/Bogota")
+    future_day = datetime.now(tz) + timedelta(days=2)
+    late = future_day.replace(hour=17, minute=15, second=0, microsecond=0)
+    with pytest.raises(ValueError, match="intervalos"):
+        bot_app.validate_slot_datetime(late.isoformat(), settings)
+
+    valid_grid_but_overrun = future_day.replace(hour=17, minute=45, second=0, microsecond=0)
+    with pytest.raises(ValueError, match="después del horario"):
+        bot_app.validate_slot_datetime(valid_grid_but_overrun.isoformat(), settings)
+
+
+
+def test_concurrent_duplicate_returns_retryable_busy_state(tmp_path):
+    db_path = str(tmp_path / "busy.db")
+    assert bot_app.claim_message(db_path, "wamid.busy", "573001112233") is True
+    assert bot_app.claim_message(db_path, "wamid.busy", "573001112233") == "busy"
+    bot_app.finish_message(db_path, "wamid.busy", "done")
+    assert bot_app.claim_message(db_path, "wamid.busy", "573001112233") is False

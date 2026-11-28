@@ -20,3 +20,7 @@ uv run uvicorn app:app --reload
 ```bash
 uv run pytest
 ```
+
+## Reintentos y agenda
+
+Los mensajes nuevos se registran como processing y solo pasan a done después de que WhatsApp confirma la respuesta. Los fallidos se marcan failed para que Meta pueda reintentarlos. Las citas deben coincidir con intervalos configurados y terminar antes del cierre.
