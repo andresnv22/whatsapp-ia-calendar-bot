@@ -182,3 +182,12 @@ def test_validate_slot_rejects_non_grid_and_closing_overrun():
     valid_grid_but_overrun = future_day.replace(hour=17, minute=45, second=0, microsecond=0)
     with pytest.raises(ValueError, match="después del horario"):
         bot_app.validate_slot_datetime(valid_grid_but_overrun.isoformat(), settings)
+
+
+
+def test_concurrent_duplicate_returns_retryable_busy_state(tmp_path):
+    db_path = str(tmp_path / "busy.db")
+    assert bot_app.claim_message(db_path, "wamid.busy", "573001112233") is True
+    assert bot_app.claim_message(db_path, "wamid.busy", "573001112233") == "busy"
+    bot_app.finish_message(db_path, "wamid.busy", "done")
+    assert bot_app.claim_message(db_path, "wamid.busy", "573001112233") is False

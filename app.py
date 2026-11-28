@@ -101,7 +101,7 @@ def verify_meta_signature(raw_body: bytes, signature_header: Optional[str], app_
         raise HTTPException(status_code=403, detail="Invalid X-Hub-Signature-256")
 
 
-def claim_message(db_path: str, message_id: str, sender: str) -> bool:
+def claim_message(db_path: str, message_id: str, sender: str) -> bool | str:
     """Claim atomically; failed/stale deliveries can be retried by Meta."""
     init_db(db_path)
     now = datetime.now(UTC)
@@ -119,7 +119,7 @@ def claim_message(db_path: str, message_id: str, sender: str) -> bool:
                 try:
                     age = now - datetime.fromisoformat(updated_at)
                     if age.total_seconds() < 300:
-                        return False
+                        return "busy"
                 except ValueError:
                     pass
             conn.execute(
@@ -471,7 +471,10 @@ async def receive_whatsapp_webhook(
     processed = 0
 
     for item in messages:
-        if not claim_message(settings["database_path"], item["message_id"], item["sender"]):
+        claim = claim_message(settings["database_path"], item["message_id"], item["sender"])
+        if claim == "busy":
+            raise HTTPException(status_code=503, detail="Message is currently being processed; retry later")
+        if not claim:
             continue
         try:
             reply_text = run_agent(item["sender"], item["text"], settings)
